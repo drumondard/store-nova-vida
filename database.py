@@ -29,6 +29,31 @@ MULTA_DIA_PADRAO = float(
     os.getenv("BOOK_LATE_FEE_PER_DAY", os.getenv("MULTA_DIA_PADRAO", "2.0"))
 )
 
+HEADERS_PRODUTOS = ["codigo", "nome", "preco_custo", "preco_venda", "estoque", "status"]
+HEADERS_MOVIMENTACOES = [
+    "data_hora",
+    "tipo",
+    "produto_nome",
+    "quantidade",
+    "valor_total",
+    "pagamento",
+    "categoria",
+]
+HEADERS_LIVROS = ["codigo", "titulo", "autor", "taxa_padrao", "estoque", "status"]
+HEADERS_LOCACOES = [
+    "id_locacao",
+    "codigo_livro",
+    "titulo_livro",
+    "cliente",
+    "data_emprestimo",
+    "data_prevista",
+    "data_devolucao",
+    "taxa_cobrada",
+    "forma_pagamento",
+    "status_pagamento",
+    "status_locacao",
+]
+
 _LOCK = threading.RLock()
 _CLIENT: gspread.Client | None = None
 _SPREADSHEET: gspread.Spreadsheet | None = None
@@ -160,39 +185,14 @@ def _idx_coluna(cabecalho: list[str], candidatos: list[str], fallback: int) -> i
 
 
 def init_db() -> None:
-    _obter_worksheet(
-        ABA_PRODUTOS,
-        ["codigo", "nome", "preco_custo", "preco_venda", "estoque", "status"],
-    )
-    _obter_worksheet(
-        ABA_MOVIMENTACOES,
-        ["data_hora", "tipo", "descricao", "qtd", "valor", "pagamento", "categoria"],
-    )
-    _obter_worksheet(
-        ABA_LIVROS,
-        ["codigo", "titulo", "autor", "taxa_padrao", "estoque", "status"],
-    )
-    _obter_worksheet(
-        ABA_LOCACOES,
-        [
-            "id_locacao",
-            "codigo_livro",
-            "titulo_livro",
-            "cliente",
-            "data_emprestimo",
-            "data_prevista",
-            "data_devolucao",
-            "taxa_cobrada",
-            "forma_pagamento",
-            "status_pagamento",
-            "status_locacao",
-        ],
-    )
+    _obter_worksheet(ABA_PRODUTOS, HEADERS_PRODUTOS)
+    _obter_worksheet(ABA_MOVIMENTACOES, HEADERS_MOVIMENTACOES)
+    _obter_worksheet(ABA_LIVROS, HEADERS_LIVROS)
+    _obter_worksheet(ABA_LOCACOES, HEADERS_LOCACOES)
 
 
 def listar_produtos_resumo() -> list[dict[str, Any]]:
-    headers = ["codigo", "nome", "preco_custo", "preco_venda", "estoque", "status"]
-    valores = _ler_aba(ABA_PRODUTOS, headers)
+    valores = _ler_aba(ABA_PRODUTOS, HEADERS_PRODUTOS)
     if len(valores) <= 1:
         return []
 
@@ -217,8 +217,7 @@ def listar_produtos_resumo() -> list[dict[str, Any]]:
 
 
 def consultar_estoque(filtro: str | None = None) -> str:
-    headers = ["codigo", "nome", "preco_custo", "preco_venda", "estoque", "status"]
-    valores = _ler_aba(ABA_PRODUTOS, headers)
+    valores = _ler_aba(ABA_PRODUTOS, HEADERS_PRODUTOS)
     if len(valores) <= 1:
         return "📦 CATÁLOGO VAZIO."
 
@@ -269,21 +268,27 @@ def consultar_estoque(filtro: str | None = None) -> str:
 
 
 def add_produto(nome: str, custo: float, venda: float, estoque: int) -> str:
-    headers = ["codigo", "nome", "preco_custo", "preco_venda", "estoque", "status"]
-    ws = _obter_worksheet(ABA_PRODUTOS, headers)
-    existentes = _ler_aba(ABA_PRODUTOS, headers, forcar=True)
+    ws = _obter_worksheet(ABA_PRODUTOS, HEADERS_PRODUTOS)
+    existentes = _ler_aba(ABA_PRODUTOS, HEADERS_PRODUTOS, forcar=True)
     codigo = f"P{len(existentes):03d}"
     nome_up = nome.strip().upper()
     status = "DISPONIVEL" if estoque > 0 else "SEM_ESTOQUE"
-    ws.append_row([codigo, nome_up, round(custo, 2), round(venda, 2), int(estoque), status], value_input_option="USER_ENTERED")
+    ws.append_row(
+        [codigo, nome_up, round(custo, 2), round(venda, 2), int(estoque), status],
+        value_input_option="USER_ENTERED",
+    )
     invalidar_cache(ABA_PRODUTOS)
     return f"✅ PRODUTO CADASTRADO: [{codigo}] {nome_up} — {estoque} UN. (R$ {venda:.2f})"
 
 
-def entrada_mercadoria(produto_ou_cod: str, qtd: int, registrar_caixa: bool = False, valor: float = 0.0) -> str:
-    headers = ["codigo", "nome", "preco_custo", "preco_venda", "estoque", "status"]
-    ws = _obter_worksheet(ABA_PRODUTOS, headers)
-    valores = _ler_aba(ABA_PRODUTOS, headers, forcar=True)
+def entrada_mercadoria(
+    produto_ou_cod: str,
+    qtd: int,
+    registrar_caixa: bool = False,
+    valor: float = 0.0,
+) -> str:
+    ws = _obter_worksheet(ABA_PRODUTOS, HEADERS_PRODUTOS)
+    valores = _ler_aba(ABA_PRODUTOS, HEADERS_PRODUTOS, forcar=True)
     if len(valores) <= 1:
         return "⚠️ CATÁLOGO VAZIO."
 
@@ -302,10 +307,21 @@ def entrada_mercadoria(produto_ou_cod: str, qtd: int, registrar_caixa: bool = Fa
             novo = max(0, atual + int(qtd))
             ws.update_cell(idx_linha, c_est + 1, novo)
             if len(cab) > c_status:
-                ws.update_cell(idx_linha, c_status + 1, "DISPONIVEL" if novo > 0 else "SEM_ESTOQUE")
+                ws.update_cell(
+                    idx_linha,
+                    c_status + 1,
+                    "DISPONIVEL" if novo > 0 else "SEM_ESTOQUE",
+                )
             invalidar_cache(ABA_PRODUTOS)
             if registrar_caixa and valor > 0:
-                registrar_movimentacao("COMPRA", f"REPOSIÇÃO {nome}", qtd, valor, "SAÍDA", "REPOSIÇÃO DE ESTOQUE")
+                registrar_movimentacao(
+                    "COMPRA",
+                    f"REPOSIÇÃO {nome}",
+                    qtd,
+                    valor,
+                    "SAÍDA",
+                    "REPOSIÇÃO DE ESTOQUE",
+                )
             return f"✅ ENTRADA REGISTRADA: [{cod}] {nome} → {novo} UN."
 
     return f"⚠️ PRODUTO '{termo}' NÃO ENCONTRADO."
@@ -319,21 +335,23 @@ def registrar_movimentacao(
     pagamento: str,
     categoria: str,
 ) -> str:
-    headers = ["data_hora", "tipo", "descricao", "qtd", "valor", "pagamento", "categoria"]
-    ws = _obter_worksheet(ABA_MOVIMENTACOES, headers)
+    ws = _obter_worksheet(ABA_MOVIMENTACOES, HEADERS_MOVIMENTACOES)
     agora = _agora_br_str()
     tipo_up = tipo.strip().upper()
     desc_up = descricao.strip().upper()
     pag_up = pagamento.strip().upper()
     cat_up = categoria.strip().upper()
 
-    ws.append_row([agora, tipo_up, desc_up, int(qtd), round(float(valor), 2), pag_up, cat_up], value_input_option="USER_ENTERED")
+    ws.append_row(
+        [agora, tipo_up, desc_up, int(qtd), round(float(valor), 2), pag_up, cat_up],
+        value_input_option="USER_ENTERED",
+    )
     invalidar_cache(ABA_MOVIMENTACOES)
 
     if tipo_up == "VENDA" and qtd > 0:
         _baixar_estoque_produto_se_existir(desc_up, int(qtd))
 
-    sinal = "+" if tipo_up == "VENDA" else "-"
+    sinal = "+" if tipo_up in ("VENDA", "LOCACAO", "ENTRADA") else "-"
     return (
         f"✅ {tipo_up} REGISTRADA ({agora})\n"
         f"• ITEM: {desc_up}\n"
@@ -343,9 +361,8 @@ def registrar_movimentacao(
 
 
 def _baixar_estoque_produto_se_existir(nome_produto: str, qtd: int) -> None:
-    headers = ["codigo", "nome", "preco_custo", "preco_venda", "estoque", "status"]
-    ws = _obter_worksheet(ABA_PRODUTOS, headers)
-    valores = _ler_aba(ABA_PRODUTOS, headers, forcar=True)
+    ws = _obter_worksheet(ABA_PRODUTOS, HEADERS_PRODUTOS)
+    valores = _ler_aba(ABA_PRODUTOS, HEADERS_PRODUTOS, forcar=True)
     if len(valores) <= 1:
         return
     cab = valores[0]
@@ -360,19 +377,22 @@ def _baixar_estoque_produto_se_existir(nome_produto: str, qtd: int) -> None:
             novo = max(0, atual - int(qtd))
             ws.update_cell(idx_linha, c_est + 1, novo)
             if len(cab) > c_status:
-                ws.update_cell(idx_linha, c_status + 1, "DISPONIVEL" if novo > 0 else "SEM_ESTOQUE")
+                ws.update_cell(
+                    idx_linha,
+                    c_status + 1,
+                    "DISPONIVEL" if novo > 0 else "SEM_ESTOQUE",
+                )
             invalidar_cache(ABA_PRODUTOS)
             return
 
 
 def _somar_periodo(prefixo_data: str) -> tuple[int, float, float]:
-    headers = ["data_hora", "tipo", "descricao", "qtd", "valor", "pagamento", "categoria"]
-    valores = _ler_aba(ABA_MOVIMENTACOES, headers)
+    valores = _ler_aba(ABA_MOVIMENTACOES, HEADERS_MOVIMENTACOES)
     qtd_mov = 0
     entradas = 0.0
     saidas = 0.0
     for linha in valores[1:]:
-        dt = (linha[0].strip() if len(linha) > 0 else "")
+        dt = linha[0].strip() if len(linha) > 0 else ""
         if not dt.startswith(prefixo_data):
             continue
         qtd_mov += 1
@@ -397,8 +417,7 @@ def saldo_do_dia() -> str:
 
 
 def prestacao_contas_saidas(apenas_mes_atual: bool = True) -> str:
-    headers = ["data_hora", "tipo", "descricao", "qtd", "valor", "pagamento", "categoria"]
-    valores = _ler_aba(ABA_MOVIMENTACOES, headers)
+    valores = _ler_aba(ABA_MOVIMENTACOES, HEADERS_MOVIMENTACOES)
     prefixo_mes = _hoje_br().strftime("%Y-%m")
     total = 0.0
     linhas_out: list[str] = []
@@ -447,18 +466,16 @@ def fechamento_mensal() -> str:
 
 
 def exportar_movimentacoes_csv() -> bytes:
-    headers = ["data_hora", "tipo", "descricao", "qtd", "valor", "pagamento", "categoria"]
-    valores = _ler_aba(ABA_MOVIMENTACOES, headers)
+    valores = _ler_aba(ABA_MOVIMENTACOES, HEADERS_MOVIMENTACOES)
     buf = io.StringIO()
     writer = csv.writer(buf, delimiter=";", lineterminator="\n")
-    for linha in valores or [headers]:
+    for linha in valores or [HEADERS_MOVIMENTACOES]:
         writer.writerow(linha)
     return buf.getvalue().encode("utf-8-sig")
 
 
 def listar_livros(apenas_disponiveis: bool = False) -> list[dict[str, Any]]:
-    headers = ["codigo", "titulo", "autor", "taxa_padrao", "estoque", "status"]
-    valores = _ler_aba(ABA_LIVROS, headers)
+    valores = _ler_aba(ABA_LIVROS, HEADERS_LIVROS)
     if len(valores) <= 1:
         return []
 
@@ -499,21 +516,22 @@ def listar_livros(apenas_disponiveis: bool = False) -> list[dict[str, Any]]:
 
 
 def add_livro(titulo: str, autor: str, taxa_padrao: float, codigo: str = "") -> str:
-    headers = ["codigo", "titulo", "autor", "taxa_padrao", "estoque", "status"]
-    ws = _obter_worksheet(ABA_LIVROS, headers)
-    existentes = _ler_aba(ABA_LIVROS, headers, forcar=True)
+    ws = _obter_worksheet(ABA_LIVROS, HEADERS_LIVROS)
+    existentes = _ler_aba(ABA_LIVROS, HEADERS_LIVROS, forcar=True)
     cod = codigo.strip().upper() or f"L{len(existentes):03d}"
     tit = titulo.strip().upper()
     aut = autor.strip().upper()
-    ws.append_row([cod, tit, aut, round(float(taxa_padrao), 2), 1, "DISPONIVEL"], value_input_option="USER_ENTERED")
+    ws.append_row(
+        [cod, tit, aut, round(float(taxa_padrao), 2), 1, "DISPONIVEL"],
+        value_input_option="USER_ENTERED",
+    )
     invalidar_cache(ABA_LIVROS)
     return f"✅ LIVRO CADASTRADO: [{cod}] {tit} — TAXA: R$ {float(taxa_padrao):.2f}"
 
 
 def ajustar_estoque_livro(codigo: str, quantidade: int, modo: str = "set") -> str:
-    headers = ["codigo", "titulo", "autor", "taxa_padrao", "estoque", "status"]
-    ws = _obter_worksheet(ABA_LIVROS, headers)
-    valores = _ler_aba(ABA_LIVROS, headers, forcar=True)
+    ws = _obter_worksheet(ABA_LIVROS, HEADERS_LIVROS)
+    valores = _ler_aba(ABA_LIVROS, HEADERS_LIVROS, forcar=True)
     if len(valores) <= 1:
         return "⚠️ NENHUM LIVRO CADASTRADO."
 
@@ -548,13 +566,8 @@ def registrar_emprestimo(
     forma_pagamento: str,
     status_pagamento: str,
 ) -> str:
-    headers_loc = [
-        "id_locacao", "codigo_livro", "titulo_livro", "cliente",
-        "data_emprestimo", "data_prevista", "data_devolucao",
-        "taxa_cobrada", "forma_pagamento", "status_pagamento", "status_locacao",
-    ]
-    ws_loc = _obter_worksheet(ABA_LOCACOES, headers_loc)
-    locacoes = _ler_aba(ABA_LOCACOES, headers_loc, forcar=True)
+    ws_loc = _obter_worksheet(ABA_LOCACOES, HEADERS_LOCACOES)
+    locacoes = _ler_aba(ABA_LOCACOES, HEADERS_LOCACOES, forcar=True)
 
     livros = listar_livros(apenas_disponiveis=False)
     termo = codigo_ou_titulo.strip().upper()
@@ -588,7 +601,14 @@ def registrar_emprestimo(
         ajustar_estoque_livro(cod_livro, max(0, livro["estoque"] - 1), "set")
 
     if status_pagamento.strip().upper() == "PAGO" and taxa > 0:
-        registrar_movimentacao("LOCACAO", f"LOCAÇÃO {tit_livro} ({cliente.strip().upper()})", 1, taxa, forma_pagamento, "LOCACAO")
+        registrar_movimentacao(
+            "LOCACAO",
+            f"LOCAÇÃO {tit_livro} ({cliente.strip().upper()})",
+            1,
+            taxa,
+            forma_pagamento,
+            "LOCACAO",
+        )
 
     return (
         f"📖 EMPRÉSTIMO REGISTRADO [{id_loc}]\n"
@@ -600,19 +620,14 @@ def registrar_emprestimo(
 
 
 def obter_locacoes_abertas() -> list[dict[str, Any]]:
-    headers_loc = [
-        "id_locacao", "codigo_livro", "titulo_livro", "cliente",
-        "data_emprestimo", "data_prevista", "data_devolucao",
-        "taxa_cobrada", "forma_pagamento", "status_pagamento", "status_locacao",
-    ]
-    valores = _ler_aba(ABA_LOCACOES, headers_loc)
+    valores = _ler_aba(ABA_LOCACOES, HEADERS_LOCACOES)
     if len(valores) <= 1:
         return []
 
     hoje = _hoje_br()
     abertas: list[dict[str, Any]] = []
     for linha in valores[1:]:
-        status_loc = (linha[10].strip().upper() if len(linha) > 10 else "ABERTA")
+        status_loc = linha[10].strip().upper() if len(linha) > 10 else "ABERTA"
         if status_loc != "ABERTA":
             continue
         prev = _parse_data(linha[5] if len(linha) > 5 else "")
@@ -644,14 +659,13 @@ def listar_locacoes_ativas() -> str:
     return "\n".join(linhas)
 
 
-def registrar_devolucao(alvo: str, forma_pagamento: str = "PIX", quitar_pendente: bool = False) -> str:
-    headers_loc = [
-        "id_locacao", "codigo_livro", "titulo_livro", "cliente",
-        "data_emprestimo", "data_prevista", "data_devolucao",
-        "taxa_cobrada", "forma_pagamento", "status_pagamento", "status_locacao",
-    ]
-    ws_loc = _obter_worksheet(ABA_LOCACOES, headers_loc)
-    valores = _ler_aba(ABA_LOCACOES, headers_loc, forcar=True)
+def registrar_devolucao(
+    alvo: str,
+    forma_pagamento: str = "PIX",
+    quitar_pendente: bool = False,
+) -> str:
+    ws_loc = _obter_worksheet(ABA_LOCACOES, HEADERS_LOCACOES)
+    valores = _ler_aba(ABA_LOCACOES, HEADERS_LOCACOES, forcar=True)
     if len(valores) <= 1:
         return "⚠️ NENHUMA LOCAÇÃO ENCONTRADA."
 
@@ -675,7 +689,11 @@ def registrar_devolucao(alvo: str, forma_pagamento: str = "PIX", quitar_pendente
         status_pag = linha[9].strip().upper() if len(linha) > 9 else "PENDENTE"
 
         valor_cobrar = multa + (taxa if (quitar_pendente and status_pag == "PENDENTE") else 0.0)
-        novo_status_pag = "PAGO" if (status_pag == "PAGO" or quitar_pendente or valor_cobrar == 0.0) else status_pag
+        novo_status_pag = (
+            "PAGO"
+            if (status_pag == "PAGO" or quitar_pendente or valor_cobrar == 0.0)
+            else status_pag
+        )
 
         ws_loc.update_cell(idx_linha, 7, hoje.strftime("%Y-%m-%d"))
         ws_loc.update_cell(idx_linha, 9, forma_pagamento.strip().upper())

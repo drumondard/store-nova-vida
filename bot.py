@@ -34,6 +34,7 @@ from database import (
     registrar_emprestimo,
     registrar_movimentacao,
     resumo_hoje,
+    resumo_patrimonial,
     saldo_do_dia,
 )
 
@@ -57,11 +58,11 @@ LIVROS_POR_PAGINA = 8
     COMPRA_DESC, COMPRA_VALOR, COMPRA_CAT, COMPRA_CONF,
     EST_CONSULTA, EST_ENT_PROD, EST_ENT_QTD,
     ADD_NOME, ADD_CUSTO, ADD_VENDA, ADD_EST,
-    LIV_ADD_TITULO, LIV_ADD_AUTOR, LIV_ADD_TAXA, LIV_ADD_COD,
+    LIV_ADD_TITULO, LIV_ADD_AUTOR, LIV_ADD_TAXA, LIV_ADD_ORIGEM, LIV_ADD_PATRIMONIO, LIV_ADD_COD,
     LIV_AJ_COD, LIV_AJ_QTD,
     EMP_LIVRO, EMP_CLIENTE, EMP_DIAS, EMP_TAXA, EMP_MOMENTO_PAG, EMP_PAG,
     DEV_LIVRO, DEV_PAG,
-) = range(30)
+) = range(32)
 
 
 def is_admin(update: Update) -> bool:
@@ -156,6 +157,7 @@ def menu_relatorios_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📅 Resumo de Hoje", callback_data="rel_hoje")],
         [InlineKeyboardButton("📆 Fechamento Mensal", callback_data="rel_mes")],
+        [InlineKeyboardButton("📈 Resumo Patrimonial", callback_data="rel_patrimonio")],
         [InlineKeyboardButton("📑 Exportar CSV / Excel", callback_data="rel_csv")],
         [InlineKeyboardButton("⬅️ Voltar", callback_data="menu_home")],
     ])
@@ -203,7 +205,10 @@ def _formatar_acervo_livros(livros: list[dict], pagina: int) -> tuple[str, Inlin
         qtd = l.get("estoque", l.get("quantidade", "—"))
         taxa = float(l.get("taxa_padrao") or 0.0)
         autor_txt = f" ({autor})" if autor else ""
-        linhas.append(f"{i}. [{cod}] {titulo}{autor_txt} — ESTOQUE: {qtd} | TAXA: R$ {taxa:.2f}")
+        origem = l.get("origem") or "COMPRA"
+        pat = float(l.get("valor_patrimonio") or 0.0)
+        pat_txt = "DOAÇÃO" if origem == "DOACAO" else f"R$ {pat:.2f}"
+        linhas.append(f"{i}. [{cod}] {titulo}{autor_txt} — EST: {qtd} | TAXA: R$ {taxa:.2f} | PAT: {pat_txt}")
 
     nav: list[InlineKeyboardButton] = []
     if pagina > 0:
@@ -328,6 +333,11 @@ async def nav_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not admin:
             return
         txt = await asyncio.to_thread(fechamento_mensal)
+        await render_view(update, txt, menu_relatorios_kb())
+    elif data == "rel_patrimonio":
+        if not admin:
+            return
+        txt = await asyncio.to_thread(resumo_patrimonial)
         await render_view(update, txt, menu_relatorios_kb())
     elif data == "rel_csv":
         if not admin:
@@ -676,6 +686,41 @@ async def liv_add_taxa(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await render_view(update, "VALOR INVÁLIDO. DIGITE NOVAMENTE:", InlineKeyboardMarkup([btn_cancelar()]))
         return LIV_ADD_TAXA
     context.user_data["l_taxa"] = taxa
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🛒 Compra (informar valor)", callback_data="lorig:COMPRA"),
+            InlineKeyboardButton("🎁 Doação / Adoção", callback_data="lorig:DOACAO"),
+        ],
+        btn_cancelar(),
+    ])
+    await render_view(update, "QUAL A ORIGEM DO LIVRO?", kb)
+    return LIV_ADD_ORIGEM
+
+
+async def liv_add_origem(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if q.data == "flow_cancel":
+        return await cmd_cancelar(update, context)
+    origem = q.data.split(":", 1)[1].upper()
+    context.user_data["l_origem"] = origem
+    if origem == "DOACAO":
+        context.user_data["l_patrimonio"] = 0.0
+        await render_view(update, "CÓDIGO DO LIVRO (OU '-' PARA GERAR AUTOMÁTICO):", InlineKeyboardMarkup([btn_cancelar()]))
+        return LIV_ADD_COD
+    await render_view(update, "VALOR DE COMPRA / PATRIMÔNIO EM R$ (EX.: 45.00):", InlineKeyboardMarkup([btn_cancelar()]))
+    return LIV_ADD_PATRIMONIO
+
+
+async def liv_add_patrimonio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        val = float(update.message.text.strip().replace(",", "."))
+        if val < 0:
+            raise ValueError
+    except ValueError:
+        await render_view(update, "VALOR INVÁLIDO. DIGITE NOVAMENTE (EX.: 45.00):", InlineKeyboardMarkup([btn_cancelar()]))
+        return LIV_ADD_PATRIMONIO
+    context.user_data["l_patrimonio"] = val
     await render_view(update, "CÓDIGO DO LIVRO (OU '-' PARA GERAR AUTOMÁTICO):", InlineKeyboardMarkup([btn_cancelar()]))
     return LIV_ADD_COD
 
@@ -690,6 +735,8 @@ async def liv_add_cod(update: Update, context: ContextTypes.DEFAULT_TYPE):
         d.get("l_autor", ""),
         d.get("l_taxa", 0.0),
         codigo,
+        d.get("l_origem", "COMPRA"),
+        d.get("l_patrimonio", 0.0),
     )
     context.user_data.clear()
     await render_view(update, msg, menu_livros_kb(is_admin(update)))
@@ -1090,6 +1137,8 @@ def main():
             LIV_ADD_TITULO: [MessageHandler(filters.TEXT & ~filters.COMMAND, liv_add_titulo)],
             LIV_ADD_AUTOR: [MessageHandler(filters.TEXT & ~filters.COMMAND, liv_add_autor)],
             LIV_ADD_TAXA: [MessageHandler(filters.TEXT & ~filters.COMMAND, liv_add_taxa)],
+            LIV_ADD_ORIGEM: [CallbackQueryHandler(liv_add_origem, pattern="^(lorig:.+|flow_cancel)$")],
+            LIV_ADD_PATRIMONIO: [MessageHandler(filters.TEXT & ~filters.COMMAND, liv_add_patrimonio)],
             LIV_ADD_COD: [MessageHandler(filters.TEXT & ~filters.COMMAND, liv_add_cod)],
         },
         fallbacks=cancel_fb,
