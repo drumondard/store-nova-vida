@@ -1,5 +1,6 @@
 import asyncio
 import io
+import logging
 import math
 import os
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
@@ -35,6 +36,12 @@ from database import (
     resumo_hoje,
     saldo_do_dia,
 )
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("store-nova-vida")
 
 
 def _parse_ids() -> set[str]:
@@ -213,7 +220,6 @@ def _formatar_acervo_livros(livros: list[dict], pagina: int) -> tuple[str, Inlin
 
 
 def _executar_ajuste_livro_db(codigo: str, quantidade: int, modo: str = "set") -> str:
-    """Usa a função disponível em database.py sem quebrar caso o nome varie."""
     cod = codigo.strip().upper()
     for nome_fn in ("ajustar_estoque_livro", "atualizar_estoque_livro", "set_estoque_livro"):
         fn = getattr(db, nome_fn, None)
@@ -224,7 +230,7 @@ def _executar_ajuste_livro_db(codigo: str, quantidade: int, modo: str = "set") -
                 return fn(cod, quantidade)
     return (
         f"⚠️ Função de ajuste de estoque de livro não encontrada em database.py "
-        f"(solicitado: {cod}, {modo}={quantidade}). Adicione ajustar_estoque_livro() ao database.py."
+        f"(solicitado: {cod}, {modo}={quantidade})."
     )
 
 
@@ -285,13 +291,17 @@ async def nav_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             txt = await asyncio.to_thread(consultar_estoque, None)
         except Exception as exc:
-            txt = f"⚠️ ERRO AO LER O CATÁLOGO: {exc}"
+            logger.exception("Erro ao ler catálogo: %s", exc)
+            txt = "⚠️ ERRO AO LER O CATÁLOGO. Tente novamente."
         kb = menu_estoque_kb() if admin else menu_livros_kb(False)
         await send_long_text(update, txt, kb)
     elif data == "mod_livros":
         await render_view(update, "📚 MÓDULO: LOCAÇÃO DE LIVROS", menu_livros_kb(admin))
     elif data.startswith("lv_acervo:"):
-        pagina = int(data.split(":")[1])
+        try:
+            pagina = int(data.split(":")[1])
+        except (IndexError, ValueError):
+            pagina = 0
         try:
             livros = await asyncio.to_thread(listar_livros, False)
         except TypeError:
@@ -356,9 +366,13 @@ async def venda_pick_prod(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     if q.data == "flow_cancel":
         return await cmd_cancelar(update, context)
-    idx = int(q.data.split(":")[1])
     prods = context.user_data.get("venda_prods") or []
-    p = prods[idx]
+    try:
+        idx = int(q.data.split(":")[1])
+        p = prods[idx]
+    except (IndexError, ValueError):
+        await render_view(update, "LISTA DESATUALIZADA. TENTE NOVAMENTE.", menu_caixa_kb())
+        return ConversationHandler.END
     context.user_data["v_nome"] = p["nome"]
     context.user_data["v_unit"] = p["preco_venda"]
     await render_view(
@@ -711,12 +725,13 @@ async def liv_aj_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     if q.data == "flow_cancel":
         return await cmd_cancelar(update, context)
-    idx = int(q.data.split(":")[1])
     livros = context.user_data.get("aj_livros") or []
-    if idx >= len(livros):
+    try:
+        idx = int(q.data.split(":")[1])
+        livro = livros[idx]
+    except (IndexError, ValueError):
         await render_view(update, "LISTA DESATUALIZADA. TENTE NOVAMENTE.", menu_livros_kb(True))
         return ConversationHandler.END
-    livro = livros[idx]
     cod = livro.get("codigo") or livro.get("titulo")
     context.user_data["aj_cod"] = cod
     await render_view(
@@ -781,8 +796,13 @@ async def emp_pick_livro(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     if q.data == "flow_cancel":
         return await cmd_cancelar(update, context)
-    idx = int(q.data.split(":")[1])
-    livro = context.user_data["emp_livros"][idx]
+    livros = context.user_data.get("emp_livros") or []
+    try:
+        idx = int(q.data.split(":")[1])
+        livro = livros[idx]
+    except (IndexError, ValueError):
+        await render_view(update, "LISTA DESATUALIZADA. TENTE NOVAMENTE.", menu_livros_kb(is_admin(update)))
+        return ConversationHandler.END
     context.user_data["emp_cod"] = livro["codigo"] or livro["titulo"]
     context.user_data["emp_taxa_padrao"] = livro["taxa_padrao"]
     await render_view(update, f"LIVRO: {livro['titulo']}\nDIGITE O NOME DO CLIENTE:", InlineKeyboardMarkup([btn_cancelar()]))
@@ -803,14 +823,27 @@ async def emp_cliente(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def emp_dias(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["emp_dias"] = int(update.message.text.strip())
+    try:
+        dias = int(update.message.text.strip())
+        if dias <= 0:
+            raise ValueError
+    except ValueError:
+        await render_view(update, "PRAZO INVÁLIDO. DIGITE UM INTEIRO > 0:", InlineKeyboardMarkup([btn_cancelar()]))
+        return EMP_DIAS
+    context.user_data["emp_dias"] = dias
     sug = context.user_data.get("emp_taxa_padrao", 0.0)
     await render_view(update, f"TAXA DE LOCAÇÃO EM R$ (0 PARA GRATUITA | SUGERIDA: {sug:.2f}):", InlineKeyboardMarkup([btn_cancelar()]))
     return EMP_TAXA
 
 
 async def emp_taxa(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    taxa = float(update.message.text.strip().replace(",", "."))
+    try:
+        taxa = float(update.message.text.strip().replace(",", "."))
+        if taxa < 0:
+            raise ValueError
+    except ValueError:
+        await render_view(update, "TAXA INVÁLIDA. DIGITE NOVAMENTE:", InlineKeyboardMarkup([btn_cancelar()]))
+        return EMP_TAXA
     context.user_data["emp_taxa"] = taxa
     if taxa <= 0:
         d = context.user_data
@@ -908,14 +941,15 @@ async def dev_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     if q.data == "flow_cancel":
         return await cmd_cancelar(update, context)
-    idx = int(q.data.split(":")[1])
     abertas = context.user_data.get("dev_locs") or []
-    if idx >= len(abertas):
+    try:
+        idx = int(q.data.split(":")[1])
+        loc = abertas[idx]
+    except (IndexError, ValueError):
         context.user_data.clear()
         await render_view(update, "LISTA ATUALIZADA. TENTE NOVAMENTE.", menu_livros_kb(is_admin(update)))
         return ConversationHandler.END
 
-    loc = abertas[idx]
     alvo = loc["id_locacao"] or loc["codigo_livro"] or loc["titulo_livro"]
     context.user_data["dev_alvo"] = alvo
     pendente = loc["status_pagamento"] == "PENDENTE"
@@ -957,10 +991,24 @@ async def dev_pag(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def dev_exec(update: Update, context: ContextTypes.DEFAULT_TYPE):
     alvo = update.message.text.strip().upper()
+    if not alvo:
+        await render_view(update, "CÓDIGO/ID INVÁLIDO:", InlineKeyboardMarkup([btn_cancelar()]))
+        return DEV_LIVRO
     msg = await asyncio.to_thread(registrar_devolucao, alvo, "PIX", True)
     context.user_data.clear()
     await render_view(update, msg, menu_livros_kb(is_admin(update)))
     return ConversationHandler.END
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.exception("Erro no bot: %s", context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(
+                "⚠️ Ocorreu um erro ao processar a solicitação. Use /cancelar ou /start."
+            )
+        except Exception:
+            pass
 
 
 async def post_init(application: Application):
@@ -973,9 +1021,9 @@ async def post_init(application: Application):
 
 
 def main():
-    token = os.getenv("TELEGRAM_TOKEN", "").strip()
+    token = (os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
     if not token:
-        raise RuntimeError("Defina TELEGRAM_TOKEN.")
+        raise RuntimeError("Defina TELEGRAM_TOKEN (ou TELEGRAM_BOT_TOKEN).")
 
     init_db()
     app = ApplicationBuilder().token(token).post_init(post_init).build()
@@ -1087,6 +1135,7 @@ def main():
     app.add_handler(CommandHandler("meuid", cmd_meuid))
     app.add_handler(CommandHandler("cancelar", cmd_cancelar))
     app.add_handler(CallbackQueryHandler(nav_callbacks))
+    app.add_error_handler(error_handler)
 
     webhook_url = os.getenv("WEBHOOK_URL", "").strip()
     if webhook_url:
