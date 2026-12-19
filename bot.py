@@ -34,9 +34,13 @@ from database import (
     registrar_emprestimo,
     registrar_movimentacao,
     resumo_hoje,
-    resumo_patrimonial,
     saldo_do_dia,
 )
+
+try:
+    from database import resumo_patrimonial as _db_resumo_patrimonial
+except ImportError:
+    _db_resumo_patrimonial = None
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -205,7 +209,7 @@ def _formatar_acervo_livros(livros: list[dict], pagina: int) -> tuple[str, Inlin
         qtd = l.get("estoque", l.get("quantidade", "—"))
         taxa = float(l.get("taxa_padrao") or 0.0)
         autor_txt = f" ({autor})" if autor else ""
-        origem = l.get("origem") or "COMPRA"
+        origem = (l.get("origem") or "COMPRA").upper()
         pat = float(l.get("valor_patrimonio") or 0.0)
         pat_txt = "DOAÇÃO" if origem == "DOACAO" else f"R$ {pat:.2f}"
         linhas.append(f"{i}. [{cod}] {titulo}{autor_txt} — EST: {qtd} | TAXA: R$ {taxa:.2f} | PAT: {pat_txt}")
@@ -237,6 +241,53 @@ def _executar_ajuste_livro_db(codigo: str, quantidade: int, modo: str = "set") -
         f"⚠️ Função de ajuste de estoque de livro não encontrada em database.py "
         f"(solicitado: {cod}, {modo}={quantidade})."
     )
+
+
+def _resumo_patrimonial_fallback() -> str:
+    livros = listar_livros(False)
+    abertas = obter_locacoes_abertas()
+    locados_por_cod: dict[str, int] = {}
+    taxa_pendente = 0.0
+    for loc in abertas:
+        cod = (loc.get("codigo_livro") or "").strip().upper()
+        if cod:
+            locados_por_cod[cod] = locados_por_cod.get(cod, 0) + 1
+        if (loc.get("status_pagamento") or "").upper() == "PENDENTE":
+            taxa_pendente += float(loc.get("taxa_cobrada") or 0.0)
+
+    total_est = sum(max(0, int(l.get("estoque") or 0)) for l in livros)
+    total_loc = sum(locados_por_cod.values())
+    patrimonio_livros = sum(
+        (max(0, int(l.get("estoque") or 0)) + locados_por_cod.get((l.get("codigo") or "").upper(), 0))
+        * float(l.get("valor_patrimonio") or 0.0)
+        for l in livros
+    )
+
+    prods = listar_produtos_resumo()
+    qtd_prods = sum(max(0, int(p.get("estoque") or 0)) for p in prods)
+    valor_prods = sum(
+        max(0, int(p.get("estoque") or 0)) * float(p.get("preco_venda") or 0.0)
+        for p in prods
+    )
+    return (
+        "📈 RESUMO PATRIMONIAL (ESTOQUE + LOCADOS)\n\n"
+        f"📚 LIVROS:\n"
+        f"• Em estoque: {total_est} UN.\n"
+        f"• Locados (abertos): {total_loc} UN.\n"
+        f"• Total real de exemplares: {total_est + total_loc} UN.\n"
+        f"• Patrimônio de compra: R$ {patrimonio_livros:.2f}\n"
+        f"• Taxas pendentes a receber: R$ {taxa_pendente:.2f}\n\n"
+        f"🛍️ PRODUTOS:\n"
+        f"• Em estoque: {qtd_prods} UN.\n"
+        f"• Valor estimado de venda: R$ {valor_prods:.2f}"
+    )
+
+
+def _chamar_add_livro(titulo: str, autor: str, taxa: float, codigo: str, origem: str, patrimonio: float) -> str:
+    try:
+        return add_livro(titulo, autor, taxa, codigo, origem=origem, valor_patrimonio=patrimonio)
+    except TypeError:
+        return add_livro(titulo, autor, taxa, codigo)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -337,7 +388,8 @@ async def nav_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "rel_patrimonio":
         if not admin:
             return
-        txt = await asyncio.to_thread(resumo_patrimonial)
+        fn = _db_resumo_patrimonial or _resumo_patrimonial_fallback
+        txt = await asyncio.to_thread(fn)
         await render_view(update, txt, menu_relatorios_kb())
     elif data == "rel_csv":
         if not admin:
@@ -730,7 +782,7 @@ async def liv_add_cod(update: Update, context: ContextTypes.DEFAULT_TYPE):
     codigo = "" if txt in ("", "-") else txt
     d = context.user_data
     msg = await asyncio.to_thread(
-        add_livro,
+        _chamar_add_livro,
         d.get("l_titulo", ""),
         d.get("l_autor", ""),
         d.get("l_taxa", 0.0),
@@ -1072,7 +1124,11 @@ def main():
     if not token:
         raise RuntimeError("Defina TELEGRAM_TOKEN (ou TELEGRAM_BOT_TOKEN).")
 
-    init_db()
+    try:
+        init_db()
+    except Exception as exc:
+        logger.warning("init_db falhou no startup (tentará na 1ª requisição): %s", exc)
+
     app = ApplicationBuilder().token(token).post_init(post_init).build()
 
     cancel_fb = [CommandHandler("cancelar", cmd_cancelar), CallbackQueryHandler(cmd_cancelar, pattern="^flow_cancel$")]
