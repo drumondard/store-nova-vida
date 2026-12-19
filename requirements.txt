@@ -1,0 +1,3 @@
+python-telegram-bot[webhooks]==21.10
+gspread==6.1.4
+google-auth==2.38.0

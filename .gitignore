@@ -1,0 +1,26 @@
+﻿# Bancos locais
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+venv/
+.venv/
+
+# Segredos e variáveis de ambiente
+.env
+.env.*
+!.env.example
+credentials.json
+*service-account*.json
+*.key
+*.pem
+*.rd
+
+# Logs e temporários
+*.log
+.DS_Store
